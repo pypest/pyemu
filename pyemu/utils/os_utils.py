@@ -786,6 +786,15 @@ class PyPestWorker(object):
             socket_timeout = timeout * 100
         self.socket_timeout = socket_timeout
         self.par_values = None
+        # the group, run id and description of the run the master sent with the
+        # parameters (START_RUN). the master also sends pings while the model runs,
+        # and those overwrite net_pack.group and net_pack.runid, so keep the run's
+        # own values here and send the results back under them.
+        self.run_group = None
+        self.run_id = None
+        self.run_desc = ""
+        # when get_parameters() handed the parameters out, to time the run
+        self.run_start_time = None
         self.max_reconnect_attempts = 10
         self.logger_filename = "pypestworker_{0}.txt".format(datetime.now().strftime("%Y-%m-%d-%H-%M-%S-%f"))
         self.logger = Logger(self.logger_filename,echo=verbose)
@@ -887,6 +896,9 @@ class PyPestWorker(object):
                     if lock is not None:
                         lock.acquire()
                     self.par_values =  self.net_pack.data_pak.copy()
+                    self.run_group = self.net_pack.group
+                    self.run_id = self.net_pack.runid
+                    self.run_desc = self.net_pack.desc
                     if lock is not None:
                         lock.release()
 
@@ -943,9 +955,10 @@ class PyPestWorker(object):
                             continue
 
                 elif self.net_pack.mtype == 15:
+                    # reply with the ping's own group and run id
                     if self._send_lock is not None:
                         self._send_lock.acquire()
-                    sucess = self.send(15, self.net_pack.group,
+                    success = self.send(15, self.net_pack.group,
                               self.net_pack.runid,
                               "ping back")
                     if self._send_lock is not None:
@@ -965,6 +978,14 @@ class PyPestWorker(object):
                     return
                 elif self.net_pack.mtype == 16:
                     self.message("master is requesting run kill...", True)
+                    # forget the run, so a result that comes in late isn't sent under its run id
+                    if lock is not None:
+                        lock.acquire()
+                    self.run_group = None
+                    self.run_id = None
+                    self.run_desc = ""
+                    if lock is not None:
+                        lock.release()
 
                 else:
                     self.message("WARNING: unsupported request received: {0}".format(NetPack.netpack_type[self.net_pack.mtype]), True)
@@ -985,6 +1006,7 @@ class PyPestWorker(object):
             time.sleep(self.timeout)
         if len(pars) != len(self.par_names):
             raise Exception("len(par vals) {0} != len(par names)".format(len(pars),len(self.par_names)))
+        self.run_start_time = time.time()
         return pd.Series(data=pars,index=self.par_names)
 
 
@@ -1015,16 +1037,33 @@ class PyPestWorker(object):
         if np.any(np.isnan(_parvals)):
             raise Exception("nans in parvals")
 
-        #first reset par_values to None
+        # the run time in seconds, from when get_parameters() handed out the parameters
+        if self.run_start_time is None:
+            run_time = 0.0
+        else:
+            run_time = time.time() - self.run_start_time
+        self.run_start_time = None
+
+        # reset par_values to None and get the run's group and run id
         self._lock.acquire()
         self.par_values = None
+        group = self.run_group
+        runid = self.run_id
+        desc = self.run_desc
+        self.run_group = None
+        self.run_id = None
+        self.run_desc = ""
         self._lock.release()
 
-        data = np.concatenate((_parvals,_obsvals))
+        # the master expects the par values, then the obs values, then the run time,
+        # all as 8 byte little-endian doubles
+        data = np.concatenate((_parvals, _obsvals, [run_time])).astype("<f8")
 
         self._send_lock.acquire()
-        # send the stack obsvals and par vals
-        self.send(11, self.net_pack.group, self.net_pack.runid, self.net_pack.desc, data=data)
+        if runid is None:
+            self.message("WARNING: not sending results, the master killed this run", True)
+        else:
+            self.send(11, group, runid, desc, data=data)
 
         # now send the ready message
         if request_more_pars:
@@ -1040,9 +1079,12 @@ class PyPestWorker(object):
 
     def send_failed_run(self,group=None,runid=None,desc="failed"):
         if group is None:
-            group = self.net_pack.group
+            group = self.run_group
         if runid is None:
-            runid = self.net_pack.runid
+            runid = self.run_id
+        if runid is None:
+            self.message("WARNING: not sending failed run, the master killed this run", True)
+            return
         self._send_lock.acquire()
         self.send(12, int(group), int(runid), desc, data=0.0)
         self._send_lock.release()
@@ -1050,9 +1092,12 @@ class PyPestWorker(object):
 
     def send_killed_run(self,group=None,runid=None,desc="killed"):
         if group is None:
-            group = self.net_pack.group
+            group = self.run_group
         if runid is None:
-            runid = self.net_pack.runid
+            runid = self.run_id
+        if runid is None:
+            self.message("WARNING: not sending killed run, no run id saved for it", True)
+            return
         self._send_lock.acquire()
         self.send(13, int(group), int(runid), desc, data=0.0)
         self._send_lock.release()
