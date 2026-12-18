@@ -15,6 +15,19 @@ pd.options.display.max_colwidth = 100
 from pyemu.pst.pst_utils import SFMT, IFMT, FFMT, pst_config
 from ..pyemu_warnings import PyemuWarning
 
+
+def _remove_shapefile(shapename):
+    """delete the .shp, .shx and .dbf files of a shapefile if they exist.
+
+    pyshp 3.2.0 and later add to an existing shapefile instead of
+    overwriting it, so the old files have to be removed before writing.
+    """
+    base = os.path.splitext(shapename)[0]
+    for ext in [".shp", ".shx", ".dbf"]:
+        filename = base + ext
+        if os.path.exists(filename):
+            os.remove(filename)
+
 PP_FMT = {
     "name": SFMT,
     "x": FFMT,
@@ -506,6 +519,7 @@ def setup_pilotpoints_grid(
                 "error importing shapefile, try pip install pyshp...{0}".format(str(e))
             )
             return par_info
+        _remove_shapefile(shapename)
         try:
             shp = shapefile.Writer(target=shapename, shapeType=shapefile.POINT)
         except:
@@ -690,6 +704,7 @@ def write_pp_shapfile(pp_df, shapename=None):
 
     if shapename is None:
         shapename = "pp_locs.shp"
+    _remove_shapefile(shapename)
     try:
         shp = shapefile.Writer(shapeType=shapefile.POINT)
     except:
