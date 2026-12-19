@@ -1451,6 +1451,48 @@ class RunStor(object):
         return header, par_names, obs_names
 
     @staticmethod
+    def run_dtype(filename):
+        """the numpy dtype of one run in the file, padding included
+
+        Args:
+            filename (str): the run storage file name
+
+        Returns:
+            dtype (np.dtype): one run, in the order the fields are stored.
+                Its itemsize equals the "run_size" in the file header.
+
+        Example::
+
+            header, par_names, obs_names = pyemu.helpers.RunStor.file_info("pest.rns")
+            runs = np.memmap("pest.rns", dtype=pyemu.helpers.RunStor.run_dtype("pest.rns"),
+                             mode="r", offset=header["run_start"], shape=(header["n_runs"],))
+            # runs["pars"] is (n_runs, npar), runs["obs"] is (n_runs, nobs)
+
+        """
+        header, par_names, obs_names = RunStor.file_info(filename)
+        npar = len(par_names)
+        nobs = len(obs_names)
+        info_txt_size = 1001
+        fields = [
+            ("run_status", np.int8),
+            ("info_txt", "S{0}".format(info_txt_size)),
+            ("info_val", np.float64),
+            ("pars", np.float64, (npar,)),
+            ("obs", np.float64, (nobs,)),
+            ("buffer_status", np.int8),
+        ]
+        used_size = 1 + info_txt_size + 8 + (8 * npar) + (8 * nobs) + 1
+        padding = header["run_size"] - used_size
+        if padding < 0:
+            raise Exception(
+                "run_size {0} in the file header is smaller than the {1} bytes "
+                "the run fields need".format(header["run_size"], used_size)
+            )
+        if padding > 0:
+            fields.append(("padding", "V{0}".format(padding)))
+        return np.dtype(fields)
+
+    @staticmethod
     def status_str(r_status):
         """convert the run status string to a txt label
 

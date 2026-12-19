@@ -4162,6 +4162,36 @@ def pestpp_runstorage_file_test(tmp_path):
     assert diff.max() < 1.0e-7
 
 
+def pestpp_runstorage_dtype_test():
+    import os
+    import numpy as np
+    import pyemu
+
+    # memory-map a run storage file with run_dtype() and compare with get_data()
+    rns_file = os.path.join("utils", "runstor", "pest.rns")
+    header, par_names, obs_names = pyemu.helpers.RunStor.file_info(rns_file)
+    run_dtype = pyemu.helpers.RunStor.run_dtype(rns_file)
+    assert run_dtype.itemsize == header["run_size"]
+
+    runs = np.memmap(rns_file, dtype=run_dtype, mode="r",
+                     offset=header["run_start"], shape=(header["n_runs"],))
+    df = pyemu.helpers.RunStor(rns_file).get_data()
+    assert runs.shape[0] == df.shape[0]
+    assert np.array_equal(runs["run_status"], df.run_status.values)
+    assert np.array_equal(runs["pars"], df.loc[:, par_names].values)
+    assert np.allclose(runs["obs"], df.loc[:, obs_names].values, equal_nan=True)
+
+    # old pestpp files stored 41 bytes of info text, not 1001, so the run
+    # fields don't fit in their run_size
+    old_rns_file = os.path.join("utils", "dewater_pest.rns")
+    try:
+        pyemu.helpers.RunStor.run_dtype(old_rns_file)
+    except Exception as e:
+        assert "smaller than" in str(e)
+    else:
+        raise Exception("run_dtype() should have failed for an old run storage file")
+
+
 if __name__ == "__main__":
     pestpp_runstorage_file_test(".")
     #geostat_draws_test('.')
