@@ -6911,7 +6911,50 @@ def test_xsec_draw_center(tmp_path):
     # plt.show()
 
 
+@pytest.mark.parametrize("try_use_ppu", [True, False])
+@pytest.mark.parametrize("zone_shape", [(-1, 1), (1, -1), (-1,)])
+def test_dict_sr_zone_array_shapes(tmp_path, monkeypatch, zone_shape, try_use_ppu):
+    """one zone array should work for every array par type on a file (GH729)"""
+    if try_use_ppu:
+        pytest.importorskip("pypestutils")
+    monkeypatch.chdir(tmp_path)
+    org_d = Path("org")
+    org_d.mkdir()
+    n = 100  # 10 x 10 grid as a single-column array file, left half is active
+    sr = {i: (float(i % 10) * 1000.0, float(i // 10) * 1000.0) for i in range(n)}
+    active = np.array([1 if i % 10 < 5 else 0 for i in range(n)])
+    np.savetxt(org_d / "k.ref", np.where(active == 1, 10.0, 99.0))
+    zone_array = active.reshape(zone_shape)
+    zone_array_org = zone_array.copy()
 
+    pf = PstFrom(org_d, "new", remove_existing=True, spatial_reference=sr)
+    pp_df = pd.DataFrame({"name": ["pp_0", "pp_1", "pp_2"],
+                          "x": [1000.0, 3000.0, 2000.0],
+                          "y": [1000.0, 8000.0, 5000.0],
+                          "parval1": 1.0, "zone": 1})
+    gs = pyemu.geostats.GeoStruct(
+        variograms=pyemu.geostats.ExpVario(1.0, 5000.0), transform="log")
+    pf.add_parameters("k.ref", par_type="pilotpoints", zone_array=zone_array,
+                      par_name_base="k-pp", pargp="k-pp", geostruct=gs,
+                      ult_ubound=50.0,
+                      pp_options={"pp_space": pp_df, "spatial_reference": sr,
+                                  "try_use_ppu": try_use_ppu})
+    pf.add_parameters("k.ref", par_type="constant", zone_array=zone_array,
+                      par_name_base="k-cn", pargp="k-cn", ult_ubound=50.0)
+    pst = pf.build_pst()
+    assert np.array_equal(zone_array, zone_array_org)
+    assert zone_array.shape == zone_array_org.shape
+
+    # double the pilot points and triple the constant
+    monkeypatch.chdir(pf.new_d)
+    par = pst.parameter_data
+    par.loc[par.pargp == "k-pp", "parval1"] = 2.0
+    par.loc[par.pargp == "k-cn", "parval1"] = 3.0
+    pst.write_input_files()
+    pyemu.helpers.apply_list_and_array_pars("mult2model_info.csv")
+    arr = np.loadtxt("k.ref")
+    # active cells hit the ultimate bound, inactive cells are left alone
+    np.testing.assert_allclose(arr, np.where(active == 1, 50.0, 99.0), rtol=1e-5)
 
 
 if __name__ == "__main__":
