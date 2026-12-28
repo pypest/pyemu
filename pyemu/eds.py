@@ -307,7 +307,7 @@ class EnDS(object):
             self.obscov_arg = arg
 
     def get_posterior_prediction_convergence_summary(self,num_realization_sequence,num_replicate_sequence,
-                                             obslist_dict=None):
+                                             obslist_dict=None, method="data"):
         """repeatedly run `EnDS.get_predictive_posterior_moments() with less than all the possible
         realizations to evaluate whether the uncertainty estimates have converged
 
@@ -320,6 +320,8 @@ class EnDS(object):
                 100 randomly selected realizations, and then 6 times using 1000 randomly selected realizations.
             obslist_dict (`dict`, optional): a nested dictionary-list of groups of observations
                 to pass to `EnDS.get_predictive_posterior_moments()`.
+            method (`str`): "data", "ensemble" or "auto", passed to `EnDS.get_posterior_prediction_moments()`.
+                Default is "data".
 
         Returns:
              `dict`: a dictionary of num_reals: `pd.DataFrame` pairs, where the dataframe is the mean
@@ -346,7 +348,8 @@ class EnDS(object):
                 sim_ensemble = self.sim_ensemble.iloc[rreals,:].copy()
                 _,dfstd,_ = self.get_posterior_prediction_moments(obslist_dict=obslist_dict,
                                                                  sim_ensemble=sim_ensemble,
-                                                                 include_first_moment=False)
+                                                                 include_first_moment=False,
+                                                                 method=method)
                 rep_results.append(dfstd)
             results[nreals] = rep_results
 
@@ -361,7 +364,8 @@ class EnDS(object):
         return means
 
 
-    def get_posterior_prediction_moments(self, obslist_dict=None,sim_ensemble=None,include_first_moment=True):
+    def get_posterior_prediction_moments(self, obslist_dict=None,sim_ensemble=None,include_first_moment=True,
+                                         method="data"):
         """A dataworth method to analyze the posterior (expected) mean and uncertainty as a result of conditioning with
          some additional observations not used in the conditioning of the current ensemble results.
 
@@ -375,6 +379,18 @@ class EnDS(object):
 
             include_first_moment (`bool`): flag to include calculations of the predictive first moments.
                 This can slow things down,so if not needed, better to skip.  Default is `True`
+            method (`str`): how the conditioning is solved.  Both give the same result (to round-off):
+
+                - "data": data space (He et al., 2018).  The data covariance block
+                  C_dd + R (m x m, m = number of observations in the group) is formed and inverted.
+                - "ensemble": ensemble space.  The data deviations are whitened by the noise covariance,
+                  A = R^-1/2 D / sqrt(n-1), and the n x n matrix I + A A' (n = number of realizations) is
+                  solved, using post var(J) = P' (I + A A')^-1 P with P = prediction deviations / sqrt(n-1).
+                  The cost scales with n rather than m, so this is the practical choice when a group holds
+                  many more observations than there are realizations (e.g. dense time series).
+                - "auto": "ensemble" for groups with more observations than realizations, else "data".
+
+                Default is "data".
 
         Returns:
             tuple containing
@@ -393,6 +409,10 @@ class EnDS(object):
 
         """
 
+        method = str(method).strip().lower()
+        if method not in ("data", "ensemble", "auto"):
+            raise Exception("EnDS.get_posterior_prediction_moments(): method must be "
+                            + "'data', 'ensemble' or 'auto', not '{0}'".format(method))
 
         if obslist_dict is not None:
             if type(obslist_dict) == list:
@@ -417,17 +437,15 @@ class EnDS(object):
         if "posterior" not in obslist_dict:
             obslist_dict["posterior"] = onames
 
-        names = onames
-        names.extend(self.predictions)
+        # copy rather than extend onames in place: onames is the "posterior" group list, and extending it
+        # would add the predictions to that group's data
+        names = list(dict.fromkeys(list(onames) + list(self.predictions)))
         self.logger.log("getting deviations")
         if sim_ensemble is None:
             sim_ensemble = self.sim_ensemble
-        oe = sim_ensemble.loc[:,names].get_deviations() / np.sqrt(float(sim_ensemble.shape[0] - 1))
+        nreal = sim_ensemble.shape[0]
+        oe = sim_ensemble.loc[:,names].get_deviations() / np.sqrt(float(nreal - 1))
         self.logger.log("getting deviations")
-        self.logger.log("forming cov matrix")
-        cmat = (np.dot(oe.values.transpose(),oe.values))
-        cdf = pd.DataFrame(cmat, index=names, columns=names)
-        self.logger.log("forming cov matrix")
 
         var_data = {}
         prior_var = sim_ensemble.loc[:, self.predictions].std() ** 2
@@ -436,10 +454,33 @@ class EnDS(object):
         groups = list(obslist_dict.keys())
         groups.sort()
 
+        group_method = {}
+        for group in groups:
+            if method == "auto":
+                group_method[group] = "ensemble" if len(obslist_dict[group]) > nreal else "data"
+            else:
+                group_method[group] = method
+
+        cdf = None
+        if "data" in group_method.values():
+            # the full (data + prediction) covariance matrix is only needed for the data-space solution
+            self.logger.log("forming cov matrix")
+            cmat = (np.dot(oe.values.transpose(),oe.values))
+            cdf = pd.DataFrame(cmat, index=names, columns=names)
+            self.logger.log("forming cov matrix")
+
         mean_dfs = {}
         for group in groups:
             self.logger.log("processing "+group)
             onames = obslist_dict[group]
+            if group_method[group] == "ensemble":
+                pt_var, mean_df = self._ensemble_space_moments(oe, onames, sim_ensemble, prior_mean,
+                                                                include_first_moment)
+                if include_first_moment:
+                    mean_dfs[group] = mean_df
+                var_data[group] = pt_var
+                self.logger.log("processing " + group)
+                continue
             self.logger.log("extracting blocks from cov matrix")
 
             dd = cdf.loc[onames,onames].values.copy()
@@ -497,3 +538,63 @@ class EnDS(object):
         dfper = dfper.loc[groups,self.predictions]
 
         return mean_dfs,dfstd,dfper
+
+    def _ensemble_space_moments(self, oe, onames, sim_ensemble, prior_mean, include_first_moment):
+        """private method: posterior prediction variances (and first moments) for one group of observations,
+        solved in ensemble space.
+
+        With n realizations, D (n x m) the data deviations / sqrt(n-1), P (n x p) the prediction deviations /
+        sqrt(n-1) and R = L L' the noise covariance of the data, the whitened data are A = D L^-T, so
+        A A' = D R^-1 D'.  Then (push-through identity)
+
+            post var(J) = diag( P'P - P'D (D'D + R)^-1 D'P ) = diag( P' (I_n + A A')^-1 P )
+
+        which only needs an n x n solve.  The first-moment gain C_Jd (C_dd + R)^-1 applied to an innovation
+        delta is X' A L^-1 delta, with X = (I_n + A A')^-1 P.
+
+        Args:
+            oe (`pd.DataFrame`): deviations / sqrt(n-1) of the data and predictions (realizations x names)
+            onames ([`str`]): the observations in the group
+            sim_ensemble (`pyemu.ObservationEnsemble`): the simulated ensemble (for the innovations)
+            prior_mean (`pd.Series`): prior mean of each prediction
+            include_first_moment (`bool`): flag to calculate the first moments
+
+        Returns:
+            tuple containing
+
+            - **list**: posterior variance of each prediction (in `self.predictions` order)
+            - **pd.DataFrame**: posterior mean of each prediction for each realization, or `None`
+        """
+        nreal = oe.shape[0]
+        D = oe.loc[:, onames].values
+        P = oe.loc[:, self.predictions].values
+        self.logger.log("whitening data deviations")
+        # Cov.get(names) keeps a diagonal Cov diagonal; Cov.get(names, names) would expand it to a dense matrix
+        R = self.obscov.get(onames)
+        if R.isdiagonal:
+            sig = np.sqrt(R.x.flatten())
+
+            def whiten(X):
+                return X / sig[None, :]
+        else:
+            L = np.linalg.cholesky(R.x)
+
+            def whiten(X):
+                return np.linalg.solve(L, X.T).T
+        A = whiten(D)
+        self.logger.log("whitening data deviations")
+        self.logger.log("solving ensemble space system")
+        G = np.eye(nreal) + np.dot(A, A.T)
+        X = np.linalg.solve(G, P)
+        post_var = (P * X).sum(axis=0)
+        self.logger.log("solving ensemble space system")
+        mean_df = None
+        if include_first_moment:
+            self.logger.log("calc first moment values")
+            sim = sim_ensemble.loc[:, onames].values
+            innov = whiten(sim - sim.mean(axis=0)[None, :])
+            K = np.dot(X.T, A)  # whitened gain, predictions x observations
+            means = prior_mean.loc[self.predictions].values[None, :] + np.dot(innov, K.T)
+            mean_df = pd.DataFrame(means, index=sim_ensemble.index.values, columns=self.predictions)
+            self.logger.log("calc first moment values")
+        return list(post_var), mean_df

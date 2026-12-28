@@ -594,6 +594,86 @@ def ends_freyberg_test(tmp_path):
     ends = pyemu.EnDS(pst=pst, sim_ensemble=oe, obscov=os.path.join(test_d, "obs.unc"),predictions=predictions)
 
 
+def ends_ensemble_space_test(tmp_path):
+    """the ensemble-space solution (method="ensemble"/"auto") must match the data-space solution
+    (method="data") for diagonal and full noise covariance, second and first moments"""
+    import numpy as np
+    import pyemu
+    test_d = "ends_master"
+    test_d = setup_tmp(test_d, tmp_path)
+    case = "freyberg6_run_ies"
+    pst_name = os.path.join(test_d, case + ".pst")
+    pst = pyemu.Pst(pst_name)
+    predictions = ["headwater_20171130", "tailwater_20161130", "trgw_0_9_1_20161130"]
+    pst.pestpp_options["predictions"] = predictions
+    obs = pst.observation_data
+    zobs = [o for o, w in zip(obs.obsnme, obs.weight) if w > 0 and o not in predictions]
+    zgps = obs.loc[zobs, "obgnme"].unique()
+    obslist_dict = {zg: obs.loc[(obs.obgnme == zg) & (obs.weight > 0), "obsnme"].tolist() for zg in zgps}
+    for zg, onames in obslist_dict.items():
+        if "gage" in zg:
+            obs.loc[onames, "weight"] = 1. / (obs.loc[onames, "obsval"].abs() * 0.1 + 1.0)
+        else:
+            obs.loc[onames, "weight"] = 2.0
+    oe_name = pst_name.replace(".pst", ".0.obs.csv")
+    oe = pyemu.ObservationEnsemble.from_csv(pst=pst, filename=oe_name).iloc[:50, :]
+    nreal = oe.shape[0]
+    # a group with more observations than realizations, so "auto" uses the ensemble-space solution for it
+    big = [o for o in obs.obsnme if o.startswith("trgw") and o not in predictions and o not in zobs][:150]
+    obs.loc[big, "weight"] = 2.0
+    assert len(big) > nreal
+    obslist_dict["many_heads"] = big
+
+    def compare(ends, tol=1.0e-6):
+        m_d, s_d, p_d = ends.get_posterior_prediction_moments(obslist_dict=dict(obslist_dict), method="data")
+        for method in ["ensemble", "auto"]:
+            m_e, s_e, p_e = ends.get_posterior_prediction_moments(obslist_dict=dict(obslist_dict), method=method)
+            assert s_e.index.tolist() == s_d.index.tolist()
+            assert s_e.columns.tolist() == s_d.columns.tolist()
+            d = np.abs(s_e.values - s_d.values) / np.maximum(s_d.values, 1.0e-10)
+            assert np.nanmax(d) < tol, (method, np.nanmax(d))
+            assert np.allclose(p_e.values, p_d.values, atol=1.0e-4)
+            for gp in m_d:
+                dm = np.abs(m_e[gp].values - m_d[gp].values) / np.maximum(s_d.loc["prior"].values, 1.0e-10)
+                assert np.nanmax(dm) < tol, (method, gp, np.nanmax(dm))
+
+    # diagonal noise covariance (from weights)
+    ends = pyemu.EnDS(pst=pst, sim_ensemble=oe, predictions=predictions)
+    compare(ends)
+
+    # full noise covariance: exponentially correlated noise along each group
+    cov = pyemu.Cov.from_observation_data(pst)
+    x = np.diag(cov.as_2d.diagonal()).astype(float)
+    names = cov.row_names
+    idx = {n: i for i, n in enumerate(names)}
+    for zg, onames in obslist_dict.items():
+        if zg == "many_heads":
+            continue
+        ii = np.array([idx[o] for o in onames])
+        sd = np.sqrt(x[ii, ii])
+        lag = np.abs(np.subtract.outer(np.arange(len(ii)), np.arange(len(ii))))
+        x[np.ix_(ii, ii)] = np.outer(sd, sd) * np.exp(-lag / 3.0)
+    full = pyemu.Cov(x=x, names=names)
+    ends = pyemu.EnDS(pst=pst, sim_ensemble=oe, obscov=full, predictions=predictions)
+    compare(ends)
+
+    # the default "posterior" group holds the data only, not the predictions
+    m_d, s_d, _ = ends.get_posterior_prediction_moments(obslist_dict=dict(obslist_dict), include_first_moment=False)
+    _, s_a, _ = ends.get_posterior_prediction_moments(obslist_dict={"x": list(dict.fromkeys(
+        [o for g, n in obslist_dict.items() for o in n]))}, include_first_moment=False)
+    assert np.allclose(s_d.loc["posterior"].values, s_a.loc["x"].values, rtol=1.0e-8)
+
+    # convergence summary passes the method through
+    res = ends.get_posterior_prediction_convergence_summary([20, 40], [2, 2], obslist_dict=dict(obslist_dict),
+                                                            method="ensemble")
+    assert sorted(res.keys()) == [20, 40]
+
+    try:
+        ends.get_posterior_prediction_moments(obslist_dict=dict(obslist_dict), method="bogus")
+    except Exception:
+        pass
+    else:
+        raise Exception("method='bogus' should raise")
 
 
 if __name__ == "__main__":
