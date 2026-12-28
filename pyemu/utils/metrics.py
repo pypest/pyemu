@@ -4,7 +4,7 @@ import pyemu
 
 # lowest level functions
 # see https://pypi.org/project/hydroeval/#files for example implementation which were consulted
-def _NSE(obs, mod):
+def _NSE(mod, obs):
     """
     Calculate the Nash-Sutcliffe Efficiency
     (https://www.sciencedirect.com/science/article/pii/0022169470902556?via%3Dihub)
@@ -20,7 +20,7 @@ def _NSE(obs, mod):
     return 1 - (np.sum((obs - mod) ** 2) / np.sum((obs - np.mean(obs)) ** 2))
 
 
-def _NNSE(obs, mod):
+def _NNSE(mod, obs):
     """
     Calculate the Normalized Nash-Sutcliffe Efficiency
     (https://meetingorganizer.copernicus.org/EGU2012/EGU2012-237.pdf)
@@ -33,7 +33,7 @@ def _NNSE(obs, mod):
 
 
     """
-    return 1 / (2 - _NSE(obs, mod))
+    return 1 / (2 - _NSE(mod, obs))
 
 
 def _MAE(mod, obs):
@@ -269,8 +269,8 @@ def calc_metric_res(res, metric="all", bygroups=True, drop_zero_weight=True):
         if metric.lower() == "all":
             metric = list(ALLMETRICS.keys())
         else:
-            metric = list(metric)
-    missing_metrics = ()
+            metric = [metric]
+    missing_metrics = []
     for cm in metric:
         if cm.lower() not in ALLMETRICS:
             missing_metrics.append(cm)
@@ -339,8 +339,8 @@ def calc_metric_ensemble(
         if metric.lower() == "all":
             metric = list(ALLMETRICS.keys())
         else:
-            metric = list(metric)
-    missing_metrics = ()
+            metric = [metric]
+    missing_metrics = []
     for cm in metric:
         if cm.lower() not in ALLMETRICS:
             missing_metrics.append(cm)
