@@ -2647,10 +2647,9 @@ class Matrix(object):
         # test for diagonal
         isdiagonal = False
         if nrow == ncol:
-            diag = np.diag(np.diag(x))
-            diag_tol = 1.0e-6
-            diag_delta = np.abs(diag.sum() - x.sum())
-            if diag_delta < diag_tol:
+            # compare the entries, not their sums: off-diagonal values can be
+            # small or cancel each other
+            if np.count_nonzero(x) == np.count_nonzero(np.diag(x)):
                 isdiagonal = True
                 x = np.atleast_2d(np.diag(x)).transpose()
         return x, row_names, col_names, isdiagonal
@@ -3439,8 +3438,13 @@ class Cov(Matrix):
                     row_names.extend(cov.row_names)
                     col_names.extend(cov.col_names)
 
-                    for i in range(cov.shape[0]):
-                        x[idx + i, idx : idx + cov.shape[0]] = cov.x[i, :].copy()
+                    end = idx + cov.shape[0]
+                    if cov.isdiagonal:
+                        # only the diagonal is stored, as a column
+                        diag_idxs = np.arange(idx, end)
+                        x[diag_idxs, diag_idxs] = cov.x[:, 0]
+                    else:
+                        x[idx:end, idx:end] = cov.x
                     idx += cov.shape[0]
                 else:
                     raise Exception(

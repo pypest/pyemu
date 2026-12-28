@@ -737,6 +737,43 @@ def from_uncfile_firstlast_test(setup_empty_mat_temp):
         raise Exception("should have failed")
 
 
+@pytest.mark.parametrize(
+    "x",
+    [
+        [[1.0, 0.5, -0.5], [0.5, 1.0, 0.0], [-0.5, 0.0, 1.0]],
+        [[4.0e-8, 2.0e-8, 1.0e-8], [2.0e-8, 3.0e-8, 1.0e-8], [1.0e-8, 1.0e-8, 2.0e-8]],
+        [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+    ],
+    ids=["cancelling", "small", "diagonal"],
+)
+def cov_text_roundtrip_test(tmp_path, x):
+    import numpy as np
+    import pyemu
+
+    x = np.array(x)
+    isdiagonal = np.count_nonzero(x) == 3
+    names = ["p1", "p2", "p3"]
+    cov = pyemu.Cov(x=x, names=names)
+
+    cov.to_ascii(tmp_path / "test.cov")
+    from_ascii = pyemu.Cov.from_ascii(tmp_path / "test.cov")
+    assert from_ascii.isdiagonal == isdiagonal
+    assert from_ascii.row_names == names
+    np.testing.assert_allclose(from_ascii.as_2d, x)
+
+    unc_file = os.path.join(tmp_path, "test.unc")
+    cov.to_uncfile(unc_file, covmat_file="test_unc.cov", var_mult=2.0)
+    # a second block, to check the position of each block
+    with open(unc_file, "a") as f:
+        f.write("START STANDARD_DEVIATION\n p4 3.0\nEND STANDARD_DEVIATION\n")
+    expected = np.zeros((4, 4))
+    expected[:3, :3] = 2.0 * x
+    expected[3, 3] = 9.0
+    from_unc = pyemu.Cov.from_uncfile(unc_file)
+    assert from_unc.row_names == names + ["p4"]
+    np.testing.assert_allclose(from_unc.as_2d, expected)
+
+
 def trunc_names_test(tmp_path):
     import pyemu
     import pandas as pd
