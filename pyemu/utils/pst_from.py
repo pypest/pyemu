@@ -2424,6 +2424,19 @@ class PstFrom(object):
             if pargp is None:
                 pargp = par_name_base[0]
             shp = file_dict[list(file_dict.keys())[0]].shape
+            srs = [
+                self._spatial_reference,
+                spatial_reference,
+                (pp_options or {}).get("spatial_reference"),
+            ]
+            if (
+                any(isinstance(sr, dict) for sr in srs)
+                and zone_array is not None
+                and zone_array.size == np.prod(shp) == max(zone_array.shape)
+            ):
+                # dict spatial refs are by node, so accept (n,), (1,n) and (n,1)
+                # zone arrays and use the shape of the file for every par type
+                zone_array = np.reshape(zone_array, shp)
             # ARRAY constant, zones or grid (cell-by-cell)
             if par_type in {"constant", "zone", "grid"}:
                 self.logger.log(
@@ -2793,12 +2806,13 @@ class PstFrom(object):
                             # but we only want to use the n
                             if use_zone_array:
                                 print(np.unique(zone_array))
+                                zone_flat = zone_array.ravel()
                                 for zone in np.unique(zone_array):
                                     if int(zone) == 0:
                                         continue
                                     data = []
                                     for node, (x, y) in spatial_reference.items():
-                                        if zone_array[0, node] == zone:
+                                        if zone_flat[node] == zone:
                                             data.append([node, x, y])
                                     if len(data) == 0:
                                         continue
